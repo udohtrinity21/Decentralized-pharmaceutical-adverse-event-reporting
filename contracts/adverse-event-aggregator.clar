@@ -1,253 +1,445 @@
-;; Adverse Event Aggregator Contract
+;; Adverse Event Aggregator Smart Contract
 ;; Real-time pharmaceutical adverse event reporting, pattern analysis, and recall coordination
 
-;; Error constants
-(define-constant ERR_UNAUTHORIZED (err u100))
-(define-constant ERR_NOT_FOUND (err u101))
-(define-constant ERR_INVALID (err u102))
-(define-constant ERR_ALREADY_RECALLED (err u103))
-(define-constant ERR_THRESHOLD_NOT_MET (err u104))
+;; Constants
+(define-constant contract-owner tx-sender)
+(define-constant err-unauthorized (err u100))
+(define-constant err-not-found (err u101))
+(define-constant err-invalid-input (err u102))
+(define-constant err-already-recalled (err u103))
+(define-constant err-not-authorized-reporter (err u104))
+(define-constant err-product-inactive (err u105))
+(define-constant err-event-already-verified (err u106))
 
-;; Data variables
-(define-data-var product-count uint u0)
-(define-data-var event-count uint u0)
-(define-data-var alert-count uint u0)
+;; Severity levels
+(define-constant severity-minor u1)
+(define-constant severity-moderate u2)
+(define-constant severity-serious u3)
+(define-constant severity-life-threatening u4)
+(define-constant severity-fatal u5)
 
-;; Contract admin
-(define-constant contract-admin tx-sender)
+;; Data Variables
+(define-data-var product-counter uint u0)
+(define-data-var event-counter uint u0)
+(define-data-var alert-counter uint u0)
+(define-data-var recall-counter uint u0)
+(define-data-var total-events-reported uint u0)
 
-;; Registered pharmaceutical products
+;; Data Maps
 (define-map products
-  { product-id: uint }
-  {
-    manufacturer: principal,
-    name: (string-ascii 100),
-    batch-number: (string-ascii 50),
-    alert-threshold: uint,
-    event-count: uint,
-    recall-status: (string-ascii 20),
-    is-active: bool
-  }
+    uint
+    {
+        manufacturer: principal,
+        product-name: (string-ascii 100),
+        batch-number: (string-ascii 50),
+        alert-threshold: uint,
+        events-count: uint,
+        verified-events-count: uint,
+        recall-status: bool,
+        active: bool,
+        registered-at: uint
+    }
 )
 
-;; Adverse event reports
 (define-map adverse-events
-  { event-id: uint }
-  {
-    product-id: uint,
-    reporter: (optional principal),
-    severity: (string-ascii 20),
-    description: (string-ascii 500),
-    reported-at: uint,
-    verified: bool
-  }
+    uint
+    {
+        product-id: uint,
+        reporter: (optional principal),
+        severity: uint,
+        event-description: (string-ascii 500),
+        reported-at: uint,
+        verified: bool,
+        verified-at: (optional uint),
+        verified-by: (optional principal)
+    }
 )
 
-;; Safety alerts
 (define-map safety-alerts
-  { alert-id: uint }
-  {
-    product-id: uint,
-    alert-type: (string-ascii 50),
-    event-count: uint,
-    severity-level: uint,
-    issued-at: uint,
-    message: (string-ascii 300)
-  }
+    uint
+    {
+        product-id: uint,
+        alert-type: (string-ascii 50),
+        events-triggering: uint,
+        severity-level: uint,
+        issued-at: uint,
+        alert-message: (string-ascii 300),
+        acknowledged: bool
+    }
 )
 
-;; Authorized reporters (healthcare providers)
+(define-map product-recalls
+    uint
+    {
+        product-id: uint,
+        initiator: principal,
+        recall-reason: (string-ascii 300),
+        initiated-at: uint,
+        affected-events: uint,
+        recall-scope: (string-ascii 100)
+    }
+)
+
 (define-map authorized-reporters
-  { reporter: principal }
-  { authorized: bool }
+    principal
+    {
+        authorized: bool,
+        organization: (string-ascii 100),
+        authorized-at: uint
+    }
 )
 
-;; Read-only functions
-(define-read-only (get-product (product-id uint))
-  (map-get? products { product-id: product-id })
+(define-map manufacturer-products
+    principal
+    (list 100 uint)
 )
 
-(define-read-only (get-event (event-id uint))
-  (map-get? adverse-events { event-id: event-id })
+(define-map product-events
+    uint
+    (list 100 uint)
 )
 
-(define-read-only (get-alert (alert-id uint))
-  (map-get? safety-alerts { alert-id: alert-id })
+;; Private Functions
+(define-private (is-manufacturer (product-id uint) (caller principal))
+    (match (map-get? products product-id)
+        product (is-eq (get manufacturer product) caller)
+        false
+    )
 )
 
-(define-read-only (is-authorized-reporter (reporter principal))
-  (default-to false (get authorized (map-get? authorized-reporters { reporter: reporter })))
+(define-private (calculate-severity-score (event-count uint) (threshold uint))
+    (if (>= event-count (* threshold u3))
+        u5
+        (if (>= event-count (* threshold u2))
+            u4
+            (if (>= event-count threshold)
+                u3
+                u2
+            )
+        )
+    )
 )
 
-(define-read-only (get-product-count) (ok (var-get product-count)))
-(define-read-only (get-event-count) (ok (var-get event-count)))
-(define-read-only (get-alert-count) (ok (var-get alert-count)))
+;; Public Functions
 
-;; Public functions
-
-;; Register pharmaceutical product
-(define-public (register-product
-  (name (string-ascii 100))
-  (batch-number (string-ascii 50))
-  (alert-threshold uint)
-)
-  (let ((new-id (+ (var-get product-count) u1)))
-    (asserts! (> alert-threshold u0) ERR_INVALID)
-    (map-set products { product-id: new-id }
-      { manufacturer: tx-sender,
-        name: name,
-        batch-number: batch-number,
-        alert-threshold: alert-threshold,
-        event-count: u0,
-        recall-status: "active",
-        is-active: true })
-    (var-set product-count new-id)
-    (ok new-id)
-  )
+;; Register a pharmaceutical product
+(define-public (register-product (product-name (string-ascii 100)) (batch-number (string-ascii 50)) (alert-threshold uint))
+    (let
+        (
+            (product-id (+ (var-get product-counter) u1))
+        )
+        (asserts! (> alert-threshold u0) err-invalid-input)
+        (map-set products product-id
+            {
+                manufacturer: tx-sender,
+                product-name: product-name,
+                batch-number: batch-number,
+                alert-threshold: alert-threshold,
+                events-count: u0,
+                verified-events-count: u0,
+                recall-status: false,
+                active: true,
+                registered-at: stacks-block-height
+            }
+        )
+        (var-set product-counter product-id)
+        (map-set manufacturer-products tx-sender
+            (unwrap! (as-max-len? (append (default-to (list) (map-get? manufacturer-products tx-sender)) product-id) u100) err-invalid-input)
+        )
+        (ok product-id)
+    )
 )
 
 ;; Report adverse event
-(define-public (report-adverse-event
-  (product-id uint)
-  (severity (string-ascii 20))
-  (description (string-ascii 500))
-  (anonymous bool)
-)
-  (let (
-        (prod (unwrap! (get-product product-id) ERR_NOT_FOUND))
-        (new-event-id (+ (var-get event-count) u1))
-        (reporter-principal (if anonymous none (some tx-sender)))
-      )
-    (asserts! (get is-active prod) ERR_INVALID)
-    (map-set adverse-events { event-id: new-event-id }
-      { product-id: product-id,
-        reporter: reporter-principal,
-        severity: severity,
-        description: description,
-        reported-at: stacks-block-height,
-        verified: false })
-    (map-set products { product-id: product-id }
-      (merge prod { event-count: (+ (get event-count prod) u1) }))
-    (var-set event-count new-event-id)
-    (try! (check-and-trigger-alert product-id))
-    (ok new-event-id)
-  )
+(define-public (report-adverse-event (product-id uint) (severity uint) (event-description (string-ascii 500)) (anonymous bool))
+    (let
+        (
+            (product (unwrap! (map-get? products product-id) err-not-found))
+            (event-id (+ (var-get event-counter) u1))
+            (reporter-info (if anonymous none (some tx-sender)))
+        )
+        (asserts! (get active product) err-product-inactive)
+        (asserts! (and (>= severity severity-minor) (<= severity severity-fatal)) err-invalid-input)
+        
+        (map-set adverse-events event-id
+            {
+                product-id: product-id,
+                reporter: reporter-info,
+                severity: severity,
+                event-description: event-description,
+                reported-at: stacks-block-height,
+                verified: false,
+                verified-at: none,
+                verified-by: none
+            }
+        )
+        
+        (map-set products product-id
+            (merge product {
+                events-count: (+ (get events-count product) u1)
+            })
+        )
+        
+        (map-set product-events product-id
+            (unwrap! (as-max-len? (append (default-to (list) (map-get? product-events product-id)) event-id) u100) err-invalid-input)
+        )
+        
+        (var-set event-counter event-id)
+        (var-set total-events-reported (+ (var-get total-events-reported) u1))
+        
+        (try! (check-alert-threshold product-id))
+        
+        (ok event-id)
+    )
 )
 
-;; Check if alert threshold met and trigger alert
-(define-private (check-and-trigger-alert (product-id uint))
-  (let ((prod (unwrap! (get-product product-id) ERR_NOT_FOUND)))
-    (if (>= (get event-count prod) (get alert-threshold prod))
-      (trigger-safety-alert product-id)
-      (ok false)
+;; Check if alert threshold is reached and trigger alert
+(define-private (check-alert-threshold (product-id uint))
+    (let
+        (
+            (product (unwrap! (map-get? products product-id) err-not-found))
+        )
+        (if (>= (get events-count product) (get alert-threshold product))
+            (trigger-safety-alert product-id)
+            (ok false)
+        )
     )
-  )
 )
 
 ;; Trigger safety alert
 (define-private (trigger-safety-alert (product-id uint))
-  (let (
-        (prod (unwrap! (get-product product-id) ERR_NOT_FOUND))
-        (new-alert-id (+ (var-get alert-count) u1))
-      )
-    (map-set safety-alerts { alert-id: new-alert-id }
-      { product-id: product-id,
-        alert-type: "threshold-exceeded",
-        event-count: (get event-count prod),
-        severity-level: u3,
-        issued-at: stacks-block-height,
-        message: "Adverse event threshold exceeded - investigation required" })
-    (var-set alert-count new-alert-id)
-    (ok true)
-  )
+    (let
+        (
+            (product (unwrap! (map-get? products product-id) err-not-found))
+            (alert-id (+ (var-get alert-counter) u1))
+            (severity-level (calculate-severity-score (get events-count product) (get alert-threshold product)))
+        )
+        (map-set safety-alerts alert-id
+            {
+                product-id: product-id,
+                alert-type: "threshold-exceeded",
+                events-triggering: (get events-count product),
+                severity-level: severity-level,
+                issued-at: stacks-block-height,
+                alert-message: "Adverse event threshold exceeded - immediate investigation required",
+                acknowledged: false
+            }
+        )
+        (var-set alert-counter alert-id)
+        (ok true)
+    )
+)
+
+;; Verify adverse event
+(define-public (verify-event (event-id uint))
+    (let
+        (
+            (event (unwrap! (map-get? adverse-events event-id) err-not-found))
+            (product (unwrap! (map-get? products (get product-id event)) err-not-found))
+        )
+        (asserts! (is-eq tx-sender contract-owner) err-unauthorized)
+        (asserts! (not (get verified event)) err-event-already-verified)
+        
+        (map-set adverse-events event-id
+            (merge event {
+                verified: true,
+                verified-at: (some stacks-block-height),
+                verified-by: (some tx-sender)
+            })
+        )
+        
+        (map-set products (get product-id event)
+            (merge product {
+                verified-events-count: (+ (get verified-events-count product) u1)
+            })
+        )
+        
+        (ok true)
+    )
 )
 
 ;; Initiate product recall
-(define-public (initiate-recall (product-id uint) (reason (string-ascii 300)))
-  (let ((prod (unwrap! (get-product product-id) ERR_NOT_FOUND)))
-    (asserts! (is-eq tx-sender (get manufacturer prod)) ERR_UNAUTHORIZED)
-    (asserts! (not (is-eq (get recall-status prod) "recalled")) ERR_ALREADY_RECALLED)
-    (map-set products { product-id: product-id }
-      (merge prod { recall-status: "recalled", is-active: false }))
-    (let ((new-alert-id (+ (var-get alert-count) u1)))
-      (map-set safety-alerts { alert-id: new-alert-id }
-        { product-id: product-id,
-          alert-type: "product-recall",
-          event-count: (get event-count prod),
-          severity-level: u5,
-          issued-at: stacks-block-height,
-          message: reason })
-      (var-set alert-count new-alert-id)
+(define-public (initiate-recall (product-id uint) (recall-reason (string-ascii 300)) (recall-scope (string-ascii 100)))
+    (let
+        (
+            (product (unwrap! (map-get? products product-id) err-not-found))
+            (recall-id (+ (var-get recall-counter) u1))
+        )
+        (asserts! (is-manufacturer product-id tx-sender) err-unauthorized)
+        (asserts! (not (get recall-status product)) err-already-recalled)
+        
+        (map-set product-recalls recall-id
+            {
+                product-id: product-id,
+                initiator: tx-sender,
+                recall-reason: recall-reason,
+                initiated-at: stacks-block-height,
+                affected-events: (get events-count product),
+                recall-scope: recall-scope
+            }
+        )
+        
+        (map-set products product-id
+            (merge product {
+                recall-status: true,
+                active: false
+            })
+        )
+        
+        (var-set recall-counter recall-id)
+        
+        ;; Create critical alert for recall
+        (let ((alert-id (+ (var-get alert-counter) u1)))
+            (map-set safety-alerts alert-id
+                {
+                    product-id: product-id,
+                    alert-type: "product-recall",
+                    events-triggering: (get events-count product),
+                    severity-level: u5,
+                    issued-at: stacks-block-height,
+                    alert-message: recall-reason,
+                    acknowledged: false
+                }
+            )
+            (var-set alert-counter alert-id)
+        )
+        
+        (ok recall-id)
     )
-    (ok true)
-  )
 )
 
-;; Verify adverse event (by authorized personnel)
-(define-public (verify-event (event-id uint))
-  (let ((evt (unwrap! (get-event event-id) ERR_NOT_FOUND)))
-    (asserts! (is-eq tx-sender contract-admin) ERR_UNAUTHORIZED)
-    (map-set adverse-events { event-id: event-id }
-      (merge evt { verified: true }))
-    (ok true)
-  )
-)
-
-;; Authorize reporter
-(define-public (authorize-reporter (reporter principal))
-  (begin
-    (asserts! (is-eq tx-sender contract-admin) ERR_UNAUTHORIZED)
-    (map-set authorized-reporters { reporter: reporter } { authorized: true })
-    (ok true)
-  )
+;; Authorize healthcare reporter
+(define-public (authorize-reporter (reporter principal) (organization (string-ascii 100)))
+    (begin
+        (asserts! (is-eq tx-sender contract-owner) err-unauthorized)
+        (map-set authorized-reporters reporter
+            {
+                authorized: true,
+                organization: organization,
+                authorized-at: stacks-block-height
+            }
+        )
+        (ok true)
+    )
 )
 
 ;; Revoke reporter authorization
 (define-public (revoke-reporter (reporter principal))
-  (begin
-    (asserts! (is-eq tx-sender contract-admin) ERR_UNAUTHORIZED)
-    (map-set authorized-reporters { reporter: reporter } { authorized: false })
-    (ok true)
-  )
+    (let
+        (
+            (reporter-info (unwrap! (map-get? authorized-reporters reporter) err-not-found))
+        )
+        (asserts! (is-eq tx-sender contract-owner) err-unauthorized)
+        (map-set authorized-reporters reporter
+            (merge reporter-info {authorized: false})
+        )
+        (ok true)
+    )
 )
 
-;; Update alert threshold
+;; Acknowledge safety alert
+(define-public (acknowledge-alert (alert-id uint))
+    (let
+        (
+            (alert (unwrap! (map-get? safety-alerts alert-id) err-not-found))
+        )
+        (asserts! (is-manufacturer (get product-id alert) tx-sender) err-unauthorized)
+        (map-set safety-alerts alert-id
+            (merge alert {acknowledged: true})
+        )
+        (ok true)
+    )
+)
+
+;; Update product alert threshold
 (define-public (update-alert-threshold (product-id uint) (new-threshold uint))
-  (let ((prod (unwrap! (get-product product-id) ERR_NOT_FOUND)))
-    (asserts! (is-eq tx-sender (get manufacturer prod)) ERR_UNAUTHORIZED)
-    (asserts! (> new-threshold u0) ERR_INVALID)
-    (map-set products { product-id: product-id }
-      (merge prod { alert-threshold: new-threshold }))
-    (ok true)
-  )
+    (let
+        (
+            (product (unwrap! (map-get? products product-id) err-not-found))
+        )
+        (asserts! (is-manufacturer product-id tx-sender) err-unauthorized)
+        (asserts! (> new-threshold u0) err-invalid-input)
+        (map-set products product-id
+            (merge product {alert-threshold: new-threshold})
+        )
+        (ok true)
+    )
 )
 
-;; title: adverse-event-aggregator
-;; version:
-;; summary:
-;; description:
+;; Deactivate product
+(define-public (deactivate-product (product-id uint))
+    (let
+        (
+            (product (unwrap! (map-get? products product-id) err-not-found))
+        )
+        (asserts! (is-manufacturer product-id tx-sender) err-unauthorized)
+        (map-set products product-id
+            (merge product {active: false})
+        )
+        (ok true)
+    )
+)
 
-;; traits
-;;
+;; Read-only functions
 
-;; token definitions
-;;
+(define-read-only (get-product (product-id uint))
+    (ok (map-get? products product-id))
+)
 
-;; constants
-;;
+(define-read-only (get-adverse-event (event-id uint))
+    (ok (map-get? adverse-events event-id))
+)
 
-;; data vars
-;;
+(define-read-only (get-safety-alert (alert-id uint))
+    (ok (map-get? safety-alerts alert-id))
+)
 
-;; data maps
-;;
+(define-read-only (get-recall (recall-id uint))
+    (ok (map-get? product-recalls recall-id))
+)
 
-;; public functions
-;;
+(define-read-only (is-reporter-authorized (reporter principal))
+    (match (map-get? authorized-reporters reporter)
+        reporter-info (ok (get authorized reporter-info))
+        (ok false)
+    )
+)
 
-;; read only functions
-;;
+(define-read-only (get-manufacturer-products (manufacturer principal))
+    (ok (map-get? manufacturer-products manufacturer))
+)
 
-;; private functions
-;;
+(define-read-only (get-product-events (product-id uint))
+    (ok (map-get? product-events product-id))
+)
+
+(define-read-only (get-total-products)
+    (ok (var-get product-counter))
+)
+
+(define-read-only (get-total-events)
+    (ok (var-get event-counter))
+)
+
+(define-read-only (get-total-alerts)
+    (ok (var-get alert-counter))
+)
+
+(define-read-only (get-total-recalls)
+    (ok (var-get recall-counter))
+)
+
+(define-read-only (get-product-safety-status (product-id uint))
+    (match (map-get? products product-id)
+        product
+            (ok {
+                events-count: (get events-count product),
+                verified-count: (get verified-events-count product),
+                alert-threshold: (get alert-threshold product),
+                recall-status: (get recall-status product),
+                active: (get active product)
+            })
+        err-not-found
+    )
+)
 
